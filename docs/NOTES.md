@@ -16,7 +16,9 @@ interpreter behind a small hand-written component-model linker
 (`plugin-runner`). Deploying `assets/hello.icp` this way gives the same
 canisters as the CLI does: the same module hashes, the same environment
 variables, and the same asset-canister state hash
-(`73e5a360f4eb…`) reported by the sync plugin.
+(`73e5a360f4eb…`) reported by the sync plugin. A deployment takes minutes, so
+`deploy` only starts one and answers with its id; `status` returns how far it
+has come, event by event, and how it ended.
 
 ## Step 1: can `icp-project` run in a canister at all?
 
@@ -30,7 +32,7 @@ Three things the `host` feature takes away had to be put back:
 | Missing without `host` | What the deployer does |
 |---|---|
 | `canister::build::Builder` (the pre-built build step sits next to the script one) | `seams::Prebuilt`: the same three lines — fetch, verify sha256, copy |
-| `Syncer::host` | `Syncer::new` is still there; it is given a script runner that refuses and the wasmi plugin runner |
+| `Syncer::host` | A sync step is either a script or a plugin, and a `Syncer` is built from one runner for each. `Syncer::host` is the constructor that fills in the subprocess-based script runner; the plain `Syncer::new`, which takes both runners as arguments, remains. The deployer passes it `seams::NoScripts`, whose only behaviour is to fail a script step with "a canister cannot run a sync script", and the wasmi plugin runner of step 2 |
 | file system, id store, artifact store, wasm fetcher, network access | in-memory implementations in `deployer/src/memfs.rs` and `seams.rs` |
 
 `--untrusted` in the CLI is not a flag passed to `deploy()`. It is how the
@@ -240,6 +242,12 @@ returns the deployment's state and the events it has reported.
   code that hands control to the caller, and the canisters created so far
   stay controlled by the deployer alone. A recovery method would fix this;
   none is built.
+- **Deployment records do not survive an upgrade.** They are kept on the
+  heap. After an upgrade `status` knows none of the earlier deployments, and
+  ids start again from 0 while the canister log keeps its old lines.
+- **No way to list deployments.** `status` needs the id `deploy` answered
+  with. Ids count up from 0 and only the last 16 are kept, so a lost one can
+  be found by trying, but no method lists them.
 - **Plugin speed.** See measurements. Asset-heavy bundles will be slow and
   cost cycles in proportion.
 - **The component linker is not general.** It supports what sync plugins built
