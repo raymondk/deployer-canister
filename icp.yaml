@@ -1,0 +1,9 @@
+# The deployer itself is an ordinary icp-cli project: `icp deploy` puts it on
+# a network, and scripts/deploy-bundle.sh then hands it a bundle to deploy.
+canisters:
+  - name: deployer
+    build:
+      steps:
+        - type: script
+          commands:
+            - scripts/build.sh "$ICP_WASM_OUTPUT_PATH"

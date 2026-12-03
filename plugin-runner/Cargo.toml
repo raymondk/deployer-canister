@@ -1,0 +1,22 @@
+[package]
+name = "plugin-runner"
+description = "Runs icp-cli sync plugins (WASI preview 2 components) on the wasmi interpreter, so they can run inside a canister."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+camino.workspace = true
+candid.workspace = true
+icp-events.workspace = true
+icp-project.workspace = true
+semver = "1"
+wasmi = { version = "2.0.5", default-features = false, features = ["std", "validate", "auto-dispatch"] }
+wasmparser = { version = "0.240", default-features = false, features = ["std", "validate", "component-model", "features"] }
+
+[dev-dependencies]
+flate2 = "1"
+tar = "0.4"
+tokio = { version = "1", features = ["macros", "rt"] }
+url.workspace = true

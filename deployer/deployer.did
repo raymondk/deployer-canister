@@ -1,0 +1,10 @@
+// A canister that deploys icp-cli project bundles.
+service : {
+  // Deploys a bundle made by `icp project bundle`, as `icp deploy --untrusted`
+  // would, and answers with the id of each of the project's canisters by name.
+  //
+  // Every call is a fresh deployment. Each canister is created with 2T cycles
+  // out of the deployer's balance, and is controlled by the deployer and by
+  // the caller. Only a controller of the deployer may call this.
+  deploy : (bundle : blob) -> (variant { Ok : vec record { text; principal }; Err : text });
+}

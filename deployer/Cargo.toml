@@ -1,0 +1,28 @@
+[package]
+name = "deployer"
+description = "A canister that deploys icp-cli project bundles."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+async-trait.workspace = true
+camino.workspace = true
+candid.workspace = true
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+hex = "0.4"
+ic-cdk = "0.20"
+ic-management-canister-types = "0.9"
+ic-wasi-polyfill = { version = "0.13", features = ["transient"] }
+icp-canister-interfaces.workspace = true
+icp-events.workspace = true
+icp-project.workspace = true
+plugin-runner = { path = "../plugin-runner" }
+serde_bytes = "0.11"
+sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
+tokio = { version = "1.45", features = ["rt", "time", "sync"] }
+url.workspace = true
