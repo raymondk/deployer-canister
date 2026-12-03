@@ -167,6 +167,37 @@ so the WASI route was taken; it worked on the first run.
   a canister makes it, so `RouteTo::Canister` is ignored; `RouteTo::Subnet`
   calls the subnet id directly.
 
+## Step 5: answering before the work is done
+
+A deployment takes minutes, and a caller that has to hold one call open for
+that long sees nothing until the end. So `deploy` records a new deployment,
+spawns the work as a task and returns the deployment's id; `status` (a query)
+returns the deployment's state and the events it has reported.
+
+- **The work stays in `deploy`'s call context.** `ic_cdk::futures::spawn`
+  ties a task to the method that spawned it, and that method lasts for as
+  long as the task has calls outstanding, which a deployment always has (its
+  timers are driven by calls, see step 3). No timer crate is needed. The task
+  first calls `__deployer_yield`, so that the message which answers `deploy`
+  does nothing else and cannot be undone by a trap in the work.
+- **Events are recorded as they happen.** `deploy()` reports through an
+  `icp-events` channel. The future is wrapped so that the channel is emptied
+  after every poll, which is at least once per message. Each event goes to
+  the deployment's record (`deployer/src/progress.rs`) and, as a line, to the
+  canister log.
+- **Events are translated, not passed through.** The record holds a Candid
+  rendering of `icp_events::Event<Task>`: the task payload becomes a name
+  and a canister, and tasks are renumbered in order of appearance because
+  `TaskId` does not expose its number.
+- **A trap is noticed.** When a message of the deployment traps, ic-cdk
+  cancels the task and drops its future. A guard held by the task marks the
+  deployment `Failed` when dropped unfinished, so a poller is not left
+  watching a deployment that will never end. This path has not been
+  exercised; nothing in the hello bundle traps.
+- **Records are on the heap and bounded**: the last 16 deployments, the last
+  10 000 events of each, 500 events per `status` answer. They are gone after
+  an upgrade.
+
 ## Decisions worth knowing about
 
 - **Environment `ic`.** `deploy()` needs an environment name. Every project
@@ -181,8 +212,9 @@ so the WASI route was taken; it worked on the first run.
   themselves in the manifest. Without it nobody but the deployer could manage
   the result.
 - **Only controllers of the deployer may call `deploy`.** Each call spends
-  2T cycles per canister from the deployer's balance.
-- **Every call is a fresh deployment.** The id store lives for one call. The
+  2T cycles per canister from the deployer's balance. `status` is held to the
+  same rule, since a deployment's events include what its plugins print.
+- **Every call is a fresh deployment.** The id store lives for one deployment. The
   deployer cannot upgrade something it deployed earlier.
 
 ## Measurements (hello.icp, local PocketIC network)
@@ -190,7 +222,7 @@ so the WASI route was taken; it worked on the first run.
 | | |
 |---|---|
 | Bundle size | 1.66 MB (two canisters, one sync plugin, 7 assets) |
-| Wall time for `deploy` | about 1 min 50 s, nearly all of it the plugin |
+| Wall time for a deployment | about 1 min 50 s, nearly all of it the plugin |
 | Messages the plugin run is split over | about 30 |
 | Cycles spent besides the 4T given to the canisters | about 0.29T |
 | Deployer module | 7.1 MB (1.8 MB gzipped) |
@@ -204,9 +236,10 @@ so the WASI route was taken; it worked on the first run.
   loading the plugin component and hashing modules each happen within one
   message. A much larger bundle could hit the instruction limit there.
 - **A trap strands canisters.** If a message traps mid-deploy (say, by running
-  out of instructions), the call fails without reaching the code that hands
-  control to the caller, and the canisters created so far stay controlled by
-  the deployer alone. A recovery method would fix this; none is built.
+  out of instructions), the deployment is marked failed without reaching the
+  code that hands control to the caller, and the canisters created so far
+  stay controlled by the deployer alone. A recovery method would fix this;
+  none is built.
 - **Plugin speed.** See measurements. Asset-heavy bundles will be slow and
   cost cycles in proportion.
 - **The component linker is not general.** It supports what sync plugins built

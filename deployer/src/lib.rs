@@ -1,7 +1,8 @@
 //! A canister that deploys an `icp-cli` project bundle.
 //!
-//! `deploy` takes the bytes of a bundle made by `icp project bundle` and does
-//! what `icp deploy --untrusted` does with one: it runs
+//! `deploy` takes the bytes of a bundle made by `icp project bundle`, answers
+//! with an id, and then does what `icp deploy --untrusted` does with one, in
+//! the background; `status` tells how far it has come. The work is to run
 //! `icp_project::operations::deploy::deploy`, the function behind that
 //! command, with every seam that function reaches the outside world through
 //! implemented for a canister:
@@ -11,7 +12,7 @@
 //! | project files             | a directory, confined           | the bundle, in memory ([`memfs`]) |
 //! | canister calls            | an agent, signing as the user   | inter-canister calls ([`calls`])  |
 //! | sync plugins              | wasmtime                        | wasmi (`plugin-runner`)           |
-//! | canister ids, build cache | files under `.icp/`             | maps, for one call ([`seams`])    |
+//! | canister ids, build cache | files under `.icp/`             | maps, for one deploy ([`seams`])  |
 //! | timers                    | tokio's runtime                 | tokio, driven by hand ([`drive`]) |
 //!
 //! See `docs/NOTES.md` for how this came to be and what it cannot do.
@@ -19,17 +20,20 @@
 pub mod calls;
 pub mod drive;
 pub mod memfs;
+pub mod progress;
 pub mod seams;
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::convert::Infallible;
+use std::future::{Future, poll_fn};
+use std::pin::pin;
 use std::sync::Arc;
 
 use candid::{Encode, Principal};
 use camino::Utf8PathBuf;
 use ic_cdk::call::Call as IcCall;
 use ic_management_canister_types::{CanisterSettings, UpdateSettingsArgs};
-use icp_events::{EventKind, OutputStream, TaskOutcome};
 use icp_project::calls::CanisterCalls;
 use icp_project::canister::sync::Syncer;
 use icp_project::defer::Deferred;
@@ -44,6 +48,7 @@ use plugin_runner::{Limits, Wasmi};
 use calls::{IcCalls, IcPlatform, YIELD_METHOD};
 use drive::{Driven, InFlight, Solo};
 use memfs::MemFs;
+use progress::{Completion, DeployId, Deployments, EventKind, State, Status, Translator};
 
 /// The environment a bundle is deployed to.
 ///
@@ -60,6 +65,10 @@ const PATIENCE_SECONDS: u64 = 300;
 
 type Deployed = Vec<(String, Principal)>;
 
+thread_local! {
+    static DEPLOYMENTS: RefCell<Deployments> = RefCell::default();
+}
+
 /// A call that does nothing but come back in a later round.
 async fn tick() {
     let _ = IcCall::unbounded_wait(Principal::management_canister(), "raw_rand").await;
@@ -74,14 +83,20 @@ struct Trail {
     failures: Vec<String>,
 }
 
-async fn run(bundle: &[u8], me: Principal, in_flight: InFlight, trail: &mut Trail) -> Result<Deployed, String> {
+async fn run(
+    id: DeployId,
+    bundle: &[u8],
+    me: Principal,
+    in_flight: InFlight,
+    trail: &mut Trail,
+) -> Result<Deployed, String> {
     let files: Arc<dyn FileSystem> =
         Arc::new(MemFs::unpack(bundle).map_err(|e| e.to_string())?);
     let root = Arc::new(seams::Root(Utf8PathBuf::from(memfs::ROOT)));
     let wasm = Arc::new(seams::BundledWasm(files.clone()));
     let plugins = Arc::new(Wasmi::new(
         files.clone(),
-        Arc::new(IcPlatform::new(me, in_flight.clone())),
+        Arc::new(IcPlatform::new(me, in_flight.clone(), id)),
         Limits::default(),
     ));
 
@@ -139,27 +154,28 @@ async fn run(bundle: &[u8], me: Principal, in_flight: InFlight, trail: &mut Trai
     };
 
     let (reporter, mut events) = icp_events::channel::<Task>();
-    let result = deploy_project(&host, &deferred, &params, &reporter, &mut trail.report).await;
-    drop(reporter);
-
-    while let Ok(event) = events.try_recv() {
-        match event.kind {
-            EventKind::Output { stream: OutputStream::Stderr, line } => {
-                ic_cdk::println!("[stderr] {line}")
-            }
-            EventKind::Output { line, .. } => ic_cdk::println!("{line}"),
-            EventKind::TaskCompleted { outcome: TaskOutcome::Failed { message, causes } } => {
-                let mut failure = message;
-                for cause in causes {
-                    failure.push_str(": ");
-                    failure.push_str(&cause);
+    let mut translator = Translator::default();
+    let result = {
+        let mut deploying =
+            pin!(deploy_project(&host, &deferred, &params, &reporter, &mut trail.report));
+        // The deploy reports as it goes and is polled once per message at
+        // least, so recording after every poll keeps the record current.
+        poll_fn(|cx| {
+            let polled = deploying.as_mut().poll(cx);
+            while let Ok(event) = events.try_recv() {
+                let Some(event) = translator.translate(ic_cdk::api::time(), event) else {
+                    continue;
+                };
+                ic_cdk::println!("deploy {id} {event}");
+                if let EventKind::TaskCompleted(Completion::Failed(failure)) = &event.kind {
+                    trail.failures.push(failure.clone());
                 }
-                ic_cdk::println!("[failed] {failure}");
-                trail.failures.push(failure);
+                DEPLOYMENTS.with_borrow_mut(|deployments| deployments.record(id, event));
             }
-            _ => {}
-        }
-    }
+            polled
+        })
+        .await
+    };
     result.map_err(|e| flatten(&e))?;
 
     let ids = host.ids_by_environment(&environment).await.map_err(|e| flatten(&e))?;
@@ -198,24 +214,61 @@ async fn hand_over(calls: &IcCalls, canister: Principal, caller: Principal) -> R
         .map_err(|e| flatten(&e))
 }
 
-/// Deploys a bundle made by `icp project bundle`, as `icp deploy --untrusted`
-/// would, and returns the id of each of the project's canisters by name.
+/// Marks a deployment as failed if it is dropped before it was finished.
 ///
-/// Every call is a fresh deployment: new canisters, each created with 2T
-/// cycles out of this canister's balance, controlled by this canister and by
-/// the caller. Only a controller of this canister may call it.
-#[ic_cdk::update]
-async fn deploy(bundle: serde_bytes::ByteBuf) -> Result<Deployed, String> {
-    let caller = ic_cdk::api::msg_caller();
-    if !ic_cdk::api::is_controller(&caller) {
-        return Err("only a controller of the deployer may deploy with it".to_owned());
+/// That happens when one of the deployment's messages traps: the task running
+/// it is cancelled there and then, and nothing after the trap runs but this.
+struct Unfinished(DeployId);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        DEPLOYMENTS.with_borrow_mut(|deployments| {
+            if deployments.is_running(self.0) {
+                deployments.finish(
+                    self.0,
+                    State::Failed(
+                        "the deployment was cut short by a trap; any canister it had created \
+                         is controlled by the deployer alone"
+                            .to_owned(),
+                    ),
+                );
+            }
+        });
     }
+}
+
+/// Does the work of deployment `id` and records how it ended.
+async fn carry_out(id: DeployId, bundle: Vec<u8>, caller: Principal) {
+    let unfinished = Unfinished(id);
+    let state = match deploy_and_hand_over(id, &bundle, caller).await {
+        Ok(deployed) => State::Succeeded(deployed),
+        Err(error) => {
+            ic_cdk::println!("deploy {id} failed: {error}");
+            State::Failed(error)
+        }
+    };
+    DEPLOYMENTS.with_borrow_mut(|deployments| deployments.finish(unfinished.0, state));
+}
+
+async fn deploy_and_hand_over(
+    id: DeployId,
+    bundle: &[u8],
+    caller: Principal,
+) -> Result<Deployed, String> {
     let me = ic_cdk::api::canister_self();
+
+    // Start in a message of our own: the one this task was spawned in is the
+    // one that answers `deploy`, and a trap in it would take the answer, and
+    // the record of this deployment, with it.
+    IcCall::unbounded_wait(me, YIELD_METHOD)
+        .await
+        .map_err(|e| format!("failed to start in a new message: {e}"))?;
+
     let in_flight = InFlight::default();
     let mut trail = Trail::default();
 
     let driven = Driven::new(
-        run(&bundle, me, in_flight.clone(), &mut trail),
+        run(id, bundle, me, in_flight.clone(), &mut trail),
         in_flight.clone(),
         || Box::pin(tick()),
         ic_cdk::api::time,
@@ -260,6 +313,41 @@ async fn deploy(bundle: serde_bytes::ByteBuf) -> Result<Deployed, String> {
             Err(error)
         }
     }
+}
+
+const CONTROLLERS_ONLY: &str = "only a controller of the deployer may deploy with it";
+
+/// Starts deploying a bundle made by `icp project bundle`, as
+/// `icp deploy --untrusted` would, and returns an id to ask `status` about.
+///
+/// The deployment itself runs after this has answered. Every call is a fresh
+/// one: new canisters, each created with 2T cycles out of this canister's
+/// balance, controlled by this canister and by the caller. Only a controller
+/// of this canister may call it.
+#[ic_cdk::update]
+fn deploy(bundle: serde_bytes::ByteBuf) -> Result<DeployId, String> {
+    let caller = ic_cdk::api::msg_caller();
+    if !ic_cdk::api::is_controller(&caller) {
+        return Err(CONTROLLERS_ONLY.to_owned());
+    }
+    let id = DEPLOYMENTS.with_borrow_mut(Deployments::begin);
+    ic_cdk::futures::spawn(carry_out(id, bundle.into_vec(), caller));
+    Ok(id)
+}
+
+/// How deployment `id` is doing: whether it is running, has succeeded (with
+/// the id of each of the project's canisters by name) or has failed, and what
+/// it has reported from event number `from` onwards.
+///
+/// Only a controller of this canister may call it.
+#[ic_cdk::query]
+fn status(id: DeployId, from: u64) -> Result<Status, String> {
+    if !ic_cdk::api::is_controller(&ic_cdk::api::msg_caller()) {
+        return Err(CONTROLLERS_ONLY.to_owned());
+    }
+    DEPLOYMENTS
+        .with_borrow(|deployments| deployments.status(id, from))
+        .ok_or_else(|| format!("no deployment {id} is remembered"))
 }
 
 /// Called by the deployer on itself to split a long computation over several

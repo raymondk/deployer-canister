@@ -1,10 +1,53 @@
 // A canister that deploys icp-cli project bundles.
+
+// One thing a deployment reported. `icp deploy` draws its progress display
+// from the same events.
+type Event = record {
+  // Nanoseconds since the epoch.
+  time : nat64;
+  // The task this is about. Tasks are numbered from 0 in the order they
+  // started.
+  task : nat64;
+  kind : variant {
+    // Tasks nest: a deploy has phases, and a phase has a task per canister.
+    // `name` is a phase's title, or the kind of work ("create", "install",
+    // "sync", ...) done on `canister`.
+    TaskStarted : record { parent : opt nat64; name : text; canister : opt text };
+    StepStarted : record { number : nat32; total : nat32; "label" : text };
+    // A line of output, for instance of a sync plugin.
+    Output : record { stream : variant { Stdout; Stderr; Info }; line : text };
+    Progress : record { position : nat64 };
+    StepCompleted : record { succeeded : bool };
+    TaskCompleted : variant { Succeeded; Failed : text; Skipped : text };
+  };
+};
+
+type Status = record {
+  state : variant {
+    Running;
+    // The id of each of the project's canisters, by name.
+    Succeeded : vec record { text; principal };
+    Failed : text;
+  };
+  // Events from the index asked for onwards, oldest first; at most 500.
+  events : vec Event;
+  // The index to ask from next time, to be given only what is new.
+  next : nat64;
+};
+
 service : {
-  // Deploys a bundle made by `icp project bundle`, as `icp deploy --untrusted`
-  // would, and answers with the id of each of the project's canisters by name.
+  // Starts deploying a bundle made by `icp project bundle`, as
+  // `icp deploy --untrusted` would, and answers at once with an id to ask
+  // `status` about. The deployment runs after the answer.
   //
   // Every call is a fresh deployment. Each canister is created with 2T cycles
   // out of the deployer's balance, and is controlled by the deployer and by
   // the caller. Only a controller of the deployer may call this.
-  deploy : (bundle : blob) -> (variant { Ok : vec record { text; principal }; Err : text });
+  deploy : (bundle : blob) -> (variant { Ok : nat64; Err : text });
+
+  // How a deployment is doing, and what it has reported from event number
+  // `from` onwards. The deployer remembers its last 16 deployments, and the
+  // last 10 000 events of each, until it is upgraded. Only a controller of
+  // the deployer may call this.
+  status : (id : nat64, from : nat64) -> (variant { Ok : Status; Err : text }) query;
 }

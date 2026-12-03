@@ -175,13 +175,15 @@ impl CanisterCalls for IcCalls {
 pub struct IcPlatform {
     me: Principal,
     in_flight: InFlight,
+    /// The deployment the plugin runs for, to say so in the log.
+    deployment: u64,
     /// Messages the plugin's execution has been split over so far.
     yields: std::sync::atomic::AtomicU64,
 }
 
 impl IcPlatform {
-    pub fn new(me: Principal, in_flight: InFlight) -> Self {
-        Self { me, in_flight, yields: Default::default() }
+    pub fn new(me: Principal, in_flight: InFlight, deployment: u64) -> Self {
+        Self { me, in_flight, deployment, yields: Default::default() }
     }
 }
 
@@ -196,7 +198,10 @@ impl Platform for IcPlatform {
         let _in_flight = self.in_flight.enter();
         let yields = self.yields.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if yields.is_power_of_two() {
-            ic_cdk::println!("sync plugin: continuing in a new message ({yields} so far)");
+            ic_cdk::println!(
+                "deploy {} sync plugin: continuing in a new message ({yields} so far)",
+                self.deployment
+            );
         }
         Solo(async { IcCall::unbounded_wait(self.me, YIELD_METHOD).await })
             .await
